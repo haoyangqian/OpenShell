@@ -139,7 +139,8 @@ impl ProcessHandle {
                 for (key, value) in child_env::proxy_env_vars(&proxy_url) {
                     cmd.env(key, value);
                 }
-            } else if let Some(http_addr) = proxy.http_addr {
+            } else {
+                let http_addr = proxy.http_addr.unwrap_or_else(|| ([127, 0, 0, 1], 3128).into());
                 let proxy_url = format!("http://{http_addr}");
                 for (key, value) in child_env::proxy_env_vars(&proxy_url) {
                     cmd.env(key, value);
@@ -232,11 +233,10 @@ impl ProcessHandle {
                     "Network mode is set to proxy but no proxy configuration was provided"
                 )
             })?;
-            if let Some(http_addr) = proxy.http_addr {
-                let proxy_url = format!("http://{http_addr}");
-                for (key, value) in child_env::proxy_env_vars(&proxy_url) {
-                    cmd.env(key, value);
-                }
+            let http_addr = proxy.http_addr.unwrap_or_else(|| ([127, 0, 0, 1], 3128).into());
+            let proxy_url = format!("http://{http_addr}");
+            for (key, value) in child_env::proxy_env_vars(&proxy_url) {
+                cmd.env(key, value);
             }
         }
 

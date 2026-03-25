@@ -21,8 +21,9 @@ pub mod proxy;
 mod sandbox;
 mod secrets;
 mod ssh;
+mod storage;
 
-use miette::{IntoDiagnostic, Result};
+use miette::{IntoDiagnostic, Result, WrapErr};
 #[cfg(target_os = "linux")]
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -44,6 +45,7 @@ use crate::proxy::ProxyHandle;
 #[cfg(target_os = "linux")]
 use crate::sandbox::linux::netns::NetworkNamespace;
 use crate::secrets::SecretResolver;
+use crate::storage::maybe_start_embedded_storage;
 pub use process::{ProcessHandle, ProcessStatus};
 
 /// Default interval (seconds) for re-fetching the inference route bundle from
@@ -163,6 +165,7 @@ pub async fn run_sandbox(
     _health_port: u16,
     inference_routes: Option<String>,
 ) -> Result<i32> {
+    eprintln!("openshell-sandbox stage: command-parse");
     let (program, args) = command
         .split_first()
         .ok_or_else(|| miette::miette!("No command specified"))?;
@@ -170,6 +173,7 @@ pub async fn run_sandbox(
     // Load policy and initialize OPA engine
     let openshell_endpoint_for_proxy = openshell_endpoint.clone();
     let sandbox_name_for_agg = sandbox.clone();
+    eprintln!("openshell-sandbox stage: load-policy");
     let (policy, opa_engine) = load_policy(
         sandbox_id.clone(),
         sandbox,
@@ -182,11 +186,13 @@ pub async fn run_sandbox(
     // Validate that the required "sandbox" user exists in this image.
     // All sandbox images must include this user for privilege dropping.
     #[cfg(unix)]
+    eprintln!("openshell-sandbox stage: validate-user");
     validate_sandbox_user(&policy)?;
 
     // Fetch provider environment variables from the server.
     // This is done after loading the policy so the sandbox can still start
     // even if provider env fetch fails (graceful degradation).
+    eprintln!("openshell-sandbox stage: provider-env");
     let provider_env = if let (Some(id), Some(endpoint)) = (&sandbox_id, &openshell_endpoint) {
         match grpc_client::fetch_provider_environment(endpoint, id).await {
             Ok(env) => {
@@ -211,14 +217,22 @@ pub async fn run_sandbox(
         .map(|_| Arc::new(BinaryIdentityCache::new()));
 
     // Prepare filesystem: create and chown read_write directories
+    eprintln!("openshell-sandbox stage: prepare-filesystem");
     prepare_filesystem(&policy)?;
 
     // Generate ephemeral CA and TLS state for HTTPS L7 inspection.
     // The CA cert is written to disk so sandbox processes can trust it.
+    eprintln!("openshell-sandbox stage: setup-tls");
     let (tls_state, ca_file_paths) = if matches!(policy.network.mode, NetworkMode::Proxy) {
         match SandboxCa::generate() {
             Ok(ca) => {
-                let tls_dir = std::path::Path::new("/etc/openshell-tls");
+                let tls_dir_env = std::env::var("OPENSHELL_TLS_DIR").ok();
+                #[cfg(target_os = "linux")]
+                let default_tls_dir = "/etc/openshell-tls";
+                #[cfg(not(target_os = "linux"))]
+                let default_tls_dir = "/tmp/openshell-tls";
+                let tls_dir_owned = tls_dir_env.unwrap_or_else(|| default_tls_dir.to_string());
+                let tls_dir = std::path::Path::new(&tls_dir_owned);
                 match write_ca_files(&ca, tls_dir) {
                     Ok(paths) => {
                         // /etc/openshell-tls is subsumed by the /etc baseline
@@ -297,6 +311,12 @@ pub async fn run_sandbox(
     // the entrypoint process's /proc/net/tcp for identity binding.
     let entrypoint_pid = Arc::new(AtomicU32::new(0));
 
+    eprintln!("openshell-sandbox stage: start-storage");
+    let (storage_ctx, _embedded_storage) = maybe_start_embedded_storage()
+        .await
+        .wrap_err("failed to start embedded storage sidecar")?;
+
+    eprintln!("openshell-sandbox stage: start-proxy");
     let (_proxy, denial_rx, bypass_denial_tx) = if matches!(policy.network.mode, NetworkMode::Proxy)
     {
         let proxy_policy = policy.network.proxy.as_ref().ok_or_else(|| {
@@ -323,12 +343,14 @@ pub async fn run_sandbox(
         let bind_addr: Option<SocketAddr> = None;
 
         // Build inference context for local routing of intercepted inference calls.
+        eprintln!("openshell-sandbox stage: build-inference-context");
         let inference_ctx = build_inference_context(
             sandbox_id.as_deref(),
             openshell_endpoint_for_proxy.as_deref(),
             inference_routes.as_deref(),
         )
-        .await?;
+        .await
+        .wrap_err("failed to build inference context")?;
 
         // Create denial aggregator channel if in gRPC mode (sandbox_id present).
         // Clone the sender for the bypass monitor before passing to the proxy.
@@ -340,6 +362,7 @@ pub async fn run_sandbox(
             (None, None, None)
         };
 
+        eprintln!("openshell-sandbox stage: create-proxy-handle");
         let proxy_handle = ProxyHandle::start_with_bind_addr(
             proxy_policy,
             bind_addr,
@@ -348,10 +371,12 @@ pub async fn run_sandbox(
             entrypoint_pid.clone(),
             tls_state,
             inference_ctx,
+            storage_ctx,
             secret_resolver.clone(),
             denial_tx,
         )
-        .await?;
+        .await
+        .wrap_err("failed to start proxy handle")?;
         (Some(proxy_handle), denial_rx, bypass_denial_tx)
     } else {
         (None, None, None)
@@ -541,6 +566,7 @@ pub async fn run_sandbox(
         }
     }
 
+    eprintln!("openshell-sandbox stage: spawn-child");
     #[cfg(target_os = "linux")]
     let mut handle = ProcessHandle::spawn(
         program,
@@ -1127,7 +1153,7 @@ fn discover_policy_from_path(path: &std::path::Path) -> openshell_core::proto::S
 /// This check runs at supervisor startup (inside the container) where we can
 /// inspect `/etc/passwd`. If the user is missing, the sandbox fails fast
 /// with a clear error instead of silently running child processes as root.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn validate_sandbox_user(policy: &SandboxPolicy) -> Result<()> {
     use nix::unistd::User;
 
@@ -1153,12 +1179,17 @@ fn validate_sandbox_user(policy: &SandboxPolicy) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+fn validate_sandbox_user(_policy: &SandboxPolicy) -> Result<()> {
+    Ok(())
+}
+
 /// Prepare filesystem for the sandboxed process.
 ///
 /// Creates `read_write` directories if they don't exist and sets ownership
 /// to the configured sandbox user/group. This runs as the supervisor (root)
 /// before forking the child process.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn prepare_filesystem(policy: &SandboxPolicy) -> Result<()> {
     use nix::unistd::{Group, User, chown};
 
@@ -1229,7 +1260,7 @@ fn prepare_filesystem(policy: &SandboxPolicy) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn prepare_filesystem(_policy: &SandboxPolicy) -> Result<()> {
     Ok(())
 }

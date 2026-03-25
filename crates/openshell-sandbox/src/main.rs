@@ -175,7 +175,7 @@ async fn main() -> Result<()> {
 
     info!(command = ?command, "Starting sandbox");
 
-    let exit_code = run_sandbox(
+    let exit_code = match run_sandbox(
         command,
         args.workdir,
         args.timeout,
@@ -192,7 +192,14 @@ async fn main() -> Result<()> {
         args.health_port,
         args.inference_routes,
     )
-    .await?;
+    .await
+    {
+        Ok(exit_code) => exit_code,
+        Err(err) => {
+            eprintln!("openshell-sandbox debug error: {err:?}");
+            return Err(err);
+        }
+    };
 
     std::process::exit(exit_code);
 }

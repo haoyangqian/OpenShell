@@ -9,6 +9,7 @@ use crate::l7::tls::ProxyTlsState;
 use crate::opa::{NetworkAction, OpaEngine};
 use crate::policy::ProxyPolicy;
 use crate::secrets::{SecretResolver, rewrite_header_line};
+use crate::storage::StorageContext;
 use miette::{IntoDiagnostic, Result};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -22,6 +23,7 @@ use tracing::{debug, info, warn};
 
 const MAX_HEADER_BYTES: usize = 8192;
 const INFERENCE_LOCAL_HOST: &str = "inference.local";
+const STORAGE_LOCAL_HOST: &str = "storage.local";
 
 /// Result of a proxy CONNECT policy decision.
 struct ConnectDecision {
@@ -59,6 +61,12 @@ pub struct InferenceContext {
     routes: Arc<tokio::sync::RwLock<Vec<openshell_router::config::ResolvedRoute>>>,
     /// Routes for supervisor-only system inference (`sandbox-system`).
     system_routes: Arc<tokio::sync::RwLock<Vec<openshell_router::config::ResolvedRoute>>>,
+}
+
+/// Outcome of a storage interception attempt.
+enum StorageOutcome {
+    Routed,
+    Denied { reason: String },
 }
 
 impl InferenceContext {
@@ -131,6 +139,7 @@ impl ProxyHandle {
         entrypoint_pid: Arc<AtomicU32>,
         tls_state: Option<Arc<ProxyTlsState>>,
         inference_ctx: Option<Arc<InferenceContext>>,
+        storage_ctx: Option<Arc<StorageContext>>,
         secret_resolver: Option<Arc<SecretResolver>>,
         denial_tx: Option<mpsc::UnboundedSender<DenialEvent>>,
     ) -> Result<Self> {
@@ -161,11 +170,12 @@ impl ProxyHandle {
                         let spid = entrypoint_pid.clone();
                         let tls = tls_state.clone();
                         let inf = inference_ctx.clone();
+                        let storage = storage_ctx.clone();
                         let resolver = secret_resolver.clone();
                         let dtx = denial_tx.clone();
                         tokio::spawn(async move {
                             if let Err(err) = handle_tcp_connection(
-                                stream, opa, cache, spid, tls, inf, resolver, dtx,
+                                stream, opa, cache, spid, tls, inf, storage, resolver, dtx,
                             )
                             .await
                             {
@@ -264,6 +274,7 @@ async fn handle_tcp_connection(
     entrypoint_pid: Arc<AtomicU32>,
     tls_state: Option<Arc<ProxyTlsState>>,
     inference_ctx: Option<Arc<InferenceContext>>,
+    storage_ctx: Option<Arc<StorageContext>>,
     secret_resolver: Option<Arc<SecretResolver>>,
     denial_tx: Option<mpsc::UnboundedSender<DenialEvent>>,
 ) -> Result<()> {
@@ -329,6 +340,21 @@ async fn handle_tcp_connection(
         .await?;
         if let InferenceOutcome::Denied { reason } = outcome {
             info!(action = "deny", reason = %reason, host = INFERENCE_LOCAL_HOST, "Inference interception denied");
+        }
+        return Ok(());
+    }
+
+    if host_lc == STORAGE_LOCAL_HOST {
+        respond(&mut client, b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+        let outcome = handle_storage_interception(
+            client,
+            STORAGE_LOCAL_HOST,
+            tls_state.as_ref(),
+            storage_ctx.as_ref(),
+        )
+        .await?;
+        if let StorageOutcome::Denied { reason } = outcome {
+            info!(action = "deny", reason = %reason, host = STORAGE_LOCAL_HOST, "Storage interception denied");
         }
         return Ok(());
     }
@@ -947,6 +973,136 @@ async fn handle_inference_interception(
     }
 
     Ok(InferenceOutcome::Routed)
+}
+
+/// Handle an intercepted connection for storage routing.
+///
+/// TLS-terminates the client connection, parses a single HTTP request, and
+/// reverse-proxies it to the embedded local Cogbox service.
+async fn handle_storage_interception(
+    client: TcpStream,
+    host: &str,
+    tls_state: Option<&Arc<ProxyTlsState>>,
+    storage_ctx: Option<&Arc<StorageContext>>,
+) -> Result<StorageOutcome> {
+    use crate::l7::inference::{ParseResult, format_http_response, try_parse_http_request};
+
+    let Some(ctx) = storage_ctx else {
+        return Ok(StorageOutcome::Denied {
+            reason: "embedded storage context not configured".to_string(),
+        });
+    };
+
+    let Some(tls) = tls_state else {
+        return Ok(StorageOutcome::Denied {
+            reason: "missing TLS state".to_string(),
+        });
+    };
+
+    let mut tls_client = match crate::l7::tls::tls_terminate_client(client, tls, host).await {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(StorageOutcome::Denied {
+                reason: format!("TLS handshake failed: {e}"),
+            });
+        }
+    };
+
+    let mut buf = vec![0u8; INITIAL_INFERENCE_BUF];
+    let mut used = 0usize;
+    loop {
+        let n = match tls_client.read(&mut buf[used..]).await {
+            Ok(n) => n,
+            Err(e) => {
+                return Ok(StorageOutcome::Denied {
+                    reason: format!("I/O error: {e}"),
+                });
+            }
+        };
+        if n == 0 {
+            return Ok(StorageOutcome::Denied {
+                reason: "client closed connection".to_string(),
+            });
+        }
+        used += n;
+
+        match try_parse_http_request(&buf[..used]) {
+            ParseResult::Complete(request, _) => {
+                proxy_storage_request(&request, ctx, &mut tls_client).await?;
+                return Ok(StorageOutcome::Routed);
+            }
+            ParseResult::Incomplete => {
+                if used == buf.len() {
+                    if buf.len() >= MAX_INFERENCE_BUF {
+                        let response = format_http_response(413, &[], b"Payload Too Large");
+                        write_all(&mut tls_client, &response).await?;
+                        return Ok(StorageOutcome::Denied {
+                            reason: "payload too large".to_string(),
+                        });
+                    }
+                    buf.resize((buf.len() * 2).min(MAX_INFERENCE_BUF), 0);
+                }
+            }
+        }
+    }
+}
+
+async fn proxy_storage_request(
+    request: &crate::l7::inference::ParsedHttpRequest,
+    ctx: &StorageContext,
+    tls_client: &mut (impl tokio::io::AsyncWrite + Unpin),
+) -> Result<()> {
+    use crate::l7::inference::format_http_response;
+
+    let mut upstream = match TcpStream::connect(ctx.upstream_addr()).await {
+        Ok(stream) => stream,
+        Err(e) => {
+            let body = serde_json::json!({"error": "storage service unavailable", "raw": e.to_string()});
+            let payload = body.to_string();
+            let response = format_http_response(
+                503,
+                &[("content-type".to_string(), "application/json".to_string())],
+                payload.as_bytes(),
+            );
+            write_all(tls_client, &response).await?;
+            return Ok(());
+        }
+    };
+
+    let mut req = String::new();
+    use std::fmt::Write as _;
+    write!(&mut req, "{} {} HTTP/1.1\r\n", request.method, request.path).into_diagnostic()?;
+    write!(&mut req, "Host: {STORAGE_LOCAL_HOST}\r\n").into_diagnostic()?;
+    write!(&mut req, "Connection: close\r\n").into_diagnostic()?;
+    write!(&mut req, "Content-Length: {}\r\n", request.body.len()).into_diagnostic()?;
+    for (name, value) in sanitize_storage_request_headers(&request.headers) {
+        write!(&mut req, "{name}: {value}\r\n").into_diagnostic()?;
+    }
+    req.push_str("\r\n");
+
+    upstream.write_all(req.as_bytes()).await.into_diagnostic()?;
+    if !request.body.is_empty() {
+        upstream.write_all(&request.body).await.into_diagnostic()?;
+    }
+    upstream.flush().await.into_diagnostic()?;
+
+    let mut response = Vec::new();
+    upstream.read_to_end(&mut response).await.into_diagnostic()?;
+    write_all(tls_client, &response).await?;
+    Ok(())
+}
+
+fn sanitize_storage_request_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| !should_strip_storage_header(name))
+        .cloned()
+        .collect()
+}
+
+fn should_strip_storage_header(name: &str) -> bool {
+    let name_lc = name.to_ascii_lowercase();
+    matches!(name_lc.as_str(), "host" | "content-length") || is_hop_by_hop_header(&name_lc)
 }
 
 /// Route a parsed inference request locally via the sandbox router, or deny it.
